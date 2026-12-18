@@ -28,6 +28,7 @@ sub setup_environment {
 
 # fixme: get from plugin??
 my $replicatable_storage_types = {
+    btrfs => 1,
     zfspool => 1,
 };
 
@@ -53,7 +54,7 @@ __PACKAGE__->register_method({
     path => 'prepare_local_job',
     method => 'POST',
     description =>
-        "Prepare for starting a replication job. This is called on the target node before replication starts. This call is for internal use, and return a JSON object on stdout. The method first test if VM <vmid> reside on the local node. If so, stop immediately. After that the method scans all volume IDs for snapshots, and removes all replications snapshots with timestamps different than <last_sync>. It also removes any unused volumes. Returns a hash with boolean markers for all volumes with existing replication snapshots.",
+        "Prepare for starting a replication job on the target node, preserving protected snapshots while cleaning stale replication snapshots and unused volumes.",
     parameters => {
         additionalProperties => 0,
         properties => {
@@ -84,6 +85,12 @@ __PACKAGE__->register_method({
             parent_snapname => get_standard_option('pve-snapshot-name', {
                     optional => 1,
             }),
+            'protected-snapshots' => {
+                description => "Snapshots to keep while preparing the replication target.",
+                type => 'string',
+                format => 'string-list',
+                optional => 1,
+            },
         },
     },
     returns => { type => 'null' },
@@ -109,6 +116,8 @@ __PACKAGE__->register_method({
 
         my $last_sync = $param->{last_sync} // 0;
         my $parent_snapname = $param->{parent_snapname};
+        my $protected_snapshots =
+            [PVE::Tools::split_list($param->{'protected-snapshots'})];
 
         my $storecfg = PVE::Storage::config();
 
@@ -146,6 +155,7 @@ __PACKAGE__->register_method({
         }
         my ($local_snapshots, $cleaned_replicated_volumes) = PVE::Replication::prepare(
             $storecfg, $volids, $jobid, $last_sync, $parent_snapname, $logfunc,
+            $protected_snapshots,
         );
         for my $volid ($volids->@*) {
             next if $wanted_volids->{$volid};
@@ -176,7 +186,7 @@ __PACKAGE__->register_method({
     path => 'finalize_local_job',
     method => 'POST',
     description =>
-        "Finalize a replication job. This removes all replications snapshots with timestamps different than <last_sync>.",
+        "Finalize a replication job by removing stale snapshots except those explicitly protected.",
     parameters => {
         additionalProperties => 0,
         properties => {
@@ -190,6 +200,20 @@ __PACKAGE__->register_method({
                     "Time (UNIX epoch) of last successful sync. If not specified, all replication snapshots gets removed.",
                 type => 'integer',
                 minimum => 0,
+                optional => 1,
+            },
+            'protected-snapshots' => {
+                description => "Snapshots to keep while finalizing the replication target.",
+                type => 'string',
+                format => 'string-list',
+                optional => 1,
+            },
+            'required-snapshot' => {
+                description =>
+                    "Snapshot that must exist on every volume before acknowledging replication.",
+                type => 'string',
+                pattern => qr/[a-z0-9_\-]{1,40}/i,
+                maxLength => 40,
                 optional => 1,
             },
         },
@@ -226,7 +250,22 @@ __PACKAGE__->register_method({
             print STDERR "$msg\n";
         };
 
-        PVE::Replication::prepare($storecfg, $volids, $jobid, $last_sync, undef, $logfunc);
+        my $protected_snapshots =
+            [PVE::Tools::split_list($param->{'protected-snapshots'})];
+        my $local_snapshots = PVE::Replication::prepare(
+            $storecfg,
+            $volids,
+            $jobid,
+            $last_sync,
+            undef,
+            $logfunc,
+            $protected_snapshots,
+        );
+        PVE::Replication::verify_replication_snapshot(
+            $local_snapshots,
+            $volids,
+            $param->{'required-snapshot'},
+        ) if defined($param->{'required-snapshot'});
 
         return undef;
     },
